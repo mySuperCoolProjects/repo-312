@@ -1,0 +1,16 @@
+dist/
+.astro/
+node_modules/
+.tmp
+.cache
+.opencode
+.wrangler/
+.output/
+coverage/
+pnpm-lock.yaml
+package-lock.json
+yarn.lock
+bun.lockb
+bun.lock
+test-results/
+playwright-report/

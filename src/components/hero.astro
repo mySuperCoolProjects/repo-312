@@ -1,0 +1,366 @@
+---
+---
+
+<input type="file" id="file-input" accept="image/svg+xml" />
+
+<style is:global>
+  body {
+    margin: 0;
+    overflow: hidden;
+    background-color: #000;
+  }
+  #file-input {
+    display: none;
+  }
+</style>
+
+<script>
+  import {
+    CanvasTexture,
+    Color,
+    LinearFilter,
+    Mesh,
+    OrthographicCamera,
+    PlaneGeometry,
+    Scene,
+    ShaderMaterial,
+    Timer,
+    Vector2,
+    WebGLRenderer,
+  } from 'three';
+  import GUI from 'lil-gui';
+
+  const scene = new Scene();
+  const camera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const renderer = new WebGLRenderer({ antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  document.body.appendChild(renderer.domElement);
+
+  const vertexShader = `
+    varying vec2 vTexCoord;
+    void main() {
+      vTexCoord = uv;
+      gl_Position = vec4(position, 1.0);
+    }
+  `;
+
+  const fragmentShader = `
+    uniform float uTime;
+    uniform vec2 uResolution;
+    uniform float uIntensity;
+    uniform float uThickness;
+    uniform float uScale;
+    uniform float uAngle;
+    uniform float uNoiseScale;
+    uniform float uDistortion;
+    uniform bool uDisableAngle;
+    uniform vec3 uCoreColor;
+    uniform vec3 uEdgeColor;
+    uniform sampler2D uMask;
+
+    varying vec2 vTexCoord;
+
+    float hash21(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    }
+
+    float vNoise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(hash21(i + vec2(0.0, 0.0)), hash21(i + vec2(1.0, 0.0)), u.x),
+        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+        u.y
+      );
+    }
+
+    float fbm(vec2 p) {
+      float value = 0.0;
+      value += vNoise(p);
+      value += vNoise(p * 2.1) * 0.6;
+      value += vNoise(p * 5.4) * 0.42;
+      return value;
+    }
+
+    float computePlasma(vec2 uv, float distMap, float thicknessMult, float phase, float time) {
+      float edgeDist = (distMap - 0.5) * (uThickness * thicknessMult) + 0.5;
+      float ed = abs(edgeDist - 0.5);
+
+      vec2 p;
+      float bias;
+
+      if (uDisableAngle) {
+        vec2 cUv = uv - 0.5;
+        float t = time * 0.2 * uDistortion;
+        float st = sin(t);
+        float ct = cos(t);
+        cUv = mat2(ct, -st, st, ct) * cUv;
+
+        p = cUv * 25.0 * uNoiseScale;
+        p += phase;
+
+        bias = ed * 15.0;
+      } else {
+        vec2 cUv = uv - 0.5;
+        float s = sin(uAngle);
+        float c = cos(uAngle);
+        cUv = mat2(c, -s, s, c) * cUv;
+
+        float flowPos = cUv.x * 2.0 - cUv.y * 2.0;
+        flowPos += phase;
+
+        p = vec2(flowPos, edgeDist);
+
+        float dirFlow = edgeDist < 0.5 ? (23.0 + time * 0.035 * uDistortion) : (-11.0 + time * 0.03 * uDistortion);
+        p.x += dirFlow;
+        p.x *= 35.0 * uNoiseScale;
+
+        bias = p.x + ed;
+      }
+
+      float turb1 = fbm(p - time * 0.013) * 0.5;
+      vec2 turb2 = vec2(
+        fbm(p + turb1 * 0.5 + time - bias),
+        fbm(p + turb1 - time)
+      );
+
+      return pow((turb2.y * 2.0) * max(0.0, ed) + 0.1, 4.0);
+    }
+
+    vec3 applyGradient(float val) {
+      float exposure = 1.15 * uIntensity;
+      val = sqrt(val);
+
+      vec3 col = mix(uCoreColor, uEdgeColor, val);
+
+      col /= max(val, 0.001);
+
+      col /= (exposure + max(vec3(0.0), col));
+
+      return col;
+    }
+
+    void main() {
+      vec2 uv = vTexCoord - 0.5;
+      float aspect = uResolution.x / uResolution.y;
+      if (aspect > 1.0) {
+        uv.x *= aspect;
+      } else {
+        uv.y /= aspect;
+      }
+
+      uv /= uScale;
+      uv += 0.5;
+
+      float distMap = 0.0;
+      if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+        distMap = texture2D(uMask, uv).a;
+      }
+
+      float blend = 1.0 - vTexCoord.y;
+
+      vec3 plasma1 = applyGradient(computePlasma(uv, distMap, 1.0, 0.0, uTime)) * blend;
+      vec3 plasma2 = applyGradient(computePlasma(uv, distMap, 0.8, 1.9, uTime)) * (1.0 - blend);
+
+      vec3 finalGlow = plasma1 + plasma2;
+
+      float contourProximity = 1.0 - abs(distMap - 0.5) * 2.0;
+      float maskAlpha = smoothstep(0.0, 0.15, contourProximity);
+
+      gl_FragColor = vec4(finalGlow * maskAlpha, 1.0);
+    }
+  `;
+
+  const settings = {
+    distanceIntensity: 0.17114,
+    contourThickness: 14.014,
+    blurRadius: 22.04,
+    timeSpeed: 1.1025,
+    shapeScale: 0.8,
+    disableAngle: true,
+    effectAngle: 1.0,
+    noiseScale: 1.6559,
+    distortion: 0.1,
+    coreColor: '#ff9500',
+    edgeColor: '#ff0000',
+    uploadSVG: () => {
+      (document.getElementById('file-input') as HTMLInputElement).click();
+    },
+  };
+
+  const material = new ShaderMaterial({
+    vertexShader,
+    fragmentShader,
+    uniforms: {
+      uTime: { value: 0 },
+      uResolution: {
+        value: new Vector2(window.innerWidth, window.innerHeight),
+      },
+      uIntensity: { value: settings.distanceIntensity },
+      uThickness: { value: settings.contourThickness },
+      uScale: { value: settings.shapeScale },
+      uDisableAngle: { value: settings.disableAngle },
+      uAngle: { value: (settings.effectAngle * Math.PI) / 180 },
+      uNoiseScale: { value: settings.noiseScale },
+      uDistortion: { value: settings.distortion },
+      uCoreColor: { value: new Color(settings.coreColor) },
+      uEdgeColor: { value: new Color(settings.edgeColor) },
+      uMask: { value: null },
+    },
+  });
+
+  const plane = new Mesh(new PlaneGeometry(2, 2), material);
+  scene.add(plane);
+
+  let currentImage: HTMLImageElement | null = null;
+
+  function updateTexture(blurRadius: number): void {
+    if (!currentImage) return;
+
+    const size = 1024;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const imgAspect = currentImage.width / currentImage.height;
+    let dw = size * 0.8;
+    let dh = size * 0.8;
+    if (imgAspect > 1) {
+      dh = dw / imgAspect;
+    } else {
+      dw = dh * imgAspect;
+    }
+    const dx = (size - dw) / 2;
+    const dy = (size - dh) / 2;
+
+    ctx.drawImage(currentImage, dx, dy, dw, dh);
+    ctx.globalCompositeOperation = 'source-in';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, size, size);
+
+    const blurCanvas = document.createElement('canvas');
+    blurCanvas.width = size;
+    blurCanvas.height = size;
+    const bCtx = blurCanvas.getContext('2d');
+    if (!bCtx) return;
+
+    bCtx.filter = `blur(${blurRadius}px)`;
+    bCtx.drawImage(canvas, 0, 0);
+
+    if (material.uniforms.uMask.value) {
+      (material.uniforms.uMask.value as CanvasTexture).dispose();
+    }
+    const texture = new CanvasTexture(blurCanvas);
+    texture.minFilter = LinearFilter;
+    texture.magFilter = LinearFilter;
+    material.uniforms.uMask.value = texture;
+  }
+
+  const gui = new GUI({ title: 'Shader Settings' });
+
+  const fCore = gui.addFolder('Core Effect');
+  fCore
+    .add(settings, 'distanceIntensity', 0.01, 2.0)
+    .name('Distance Intensity')
+    .onChange((v: number) => (material.uniforms.uIntensity.value = v));
+  fCore
+    .add(settings, 'contourThickness', 1.0, 50.0)
+    .name('Contour Thickness')
+    .onChange((v: number) => (material.uniforms.uThickness.value = v));
+  fCore
+    .add(settings, 'blurRadius', 5.0, 100.0)
+    .name('Mask Blur Radius')
+    .onChange((v: number) => updateTexture(v));
+  fCore.add(settings, 'timeSpeed', 0.1, 5.0).name('Animation Speed');
+
+  const fAdv = gui.addFolder('Geometry & Transform');
+  fAdv
+    .add(settings, 'shapeScale', 0.2, 2.0)
+    .name('Shape Scale')
+    .onChange((v: number) => (material.uniforms.uScale.value = v));
+  fAdv
+    .add(settings, 'disableAngle')
+    .name('Disable Angle')
+    .onChange((v: boolean) => (material.uniforms.uDisableAngle.value = v));
+  fAdv
+    .add(settings, 'effectAngle', -180, 180)
+    .name('Effect Angle')
+    .onChange(
+      (v: number) => (material.uniforms.uAngle.value = (v * Math.PI) / 180),
+    );
+
+  const fNoise = gui.addFolder('Fractal Distortion');
+  fNoise
+    .add(settings, 'noiseScale', 0.1, 3.0)
+    .name('Noise Scale')
+    .onChange((v: number) => (material.uniforms.uNoiseScale.value = v));
+  fNoise
+    .add(settings, 'distortion', 0.1, 5.0)
+    .name('Distortion Level')
+    .onChange((v: number) => (material.uniforms.uDistortion.value = v));
+
+  const fColor = gui.addFolder('Colors');
+  fColor
+    .addColor(settings, 'coreColor')
+    .name('Core Color')
+    .onChange((v: string) => material.uniforms.uCoreColor.value.set(v));
+  fColor
+    .addColor(settings, 'edgeColor')
+    .name('Edge Color')
+    .onChange((v: string) => material.uniforms.uEdgeColor.value.set(v));
+
+  gui.add(settings, 'uploadSVG').name('Upload SVG File');
+
+  const fileInput = document.getElementById('file-input') as HTMLInputElement;
+  fileInput.addEventListener('change', (e: Event) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev: ProgressEvent<FileReader>) => {
+      const img = new Image();
+      img.onload = () => {
+        currentImage = img;
+        updateTexture(settings.blurRadius);
+      };
+      img.src = ev.target?.result as string;
+    };
+    reader.readAsDataURL(file);
+  });
+
+  const defaultSVG = `data:image/svg+xml;utf8,<svg width="600" height="693" viewBox="0 0 600 693" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M300 0L600 173.25V519.75L300 693L0 519.75V173.25L300 0Z" fill="black"/>
+</svg>
+`;
+
+  const initialImg = new Image();
+  initialImg.onload = () => {
+    currentImage = initialImg;
+    updateTexture(settings.blurRadius);
+  };
+  initialImg.src = defaultSVG;
+
+  window.addEventListener('resize', () => {
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    (material.uniforms.uResolution.value as Vector2).set(
+      window.innerWidth,
+      window.innerHeight,
+    );
+  });
+
+  const timer = new Timer();
+  let totalTime = 0;
+
+  function animate(): void {
+    requestAnimationFrame(animate);
+    timer.update();
+    totalTime += timer.getDelta() * settings.timeSpeed;
+    material.uniforms.uTime.value = totalTime;
+    renderer.render(scene, camera);
+  }
+
+  animate();
+</script>
